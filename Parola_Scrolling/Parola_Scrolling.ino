@@ -52,7 +52,7 @@ uint8_t scrollSpeed = 25;    // default frame delay value
 textEffect_t scrollEffect = PA_SCROLL_LEFT;
 textPosition_t scrollAlign = PA_LEFT;
 uint16_t scrollPause = 0; // in milliseconds
-uint8_t ledIntensity = 3; // 0...15
+uint8_t ledIntensity = 0; // 0...15
 bool invertedFont = false;
 
 // Global message buffers shared by Serial and Scrolling functions
