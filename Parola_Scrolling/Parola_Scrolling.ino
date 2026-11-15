@@ -56,7 +56,7 @@ uint8_t ledIntensity = 3; // 0...15
 bool invertedFont = false;
 
 // Global message buffers shared by Serial and Scrolling functions
-#define	BUF_SIZE	75
+#define	BUF_SIZE	512
 char curMessage[BUF_SIZE] = { "" };
 char newMessage[BUF_SIZE] = { "Deine Mudda ist jetzt auch bei Mastodon! <3 <3 <3   " };
 bool newMessageAvailable = true;
