@@ -38,21 +38,21 @@
 // need to be adapted
 #define HARDWARE_TYPE MD_MAX72XX::FC16_HW
 #define MAX_DEVICES 20
-#define CLK_PIN   13
-#define DATA_PIN  11
-#define CS_PIN    10
+#define CLK_PIN   8
+#define CS_PIN    9
+#define DATA_PIN  10
 
 // HARDWARE SPI
-MD_Parola P = MD_Parola(HARDWARE_TYPE, CS_PIN, MAX_DEVICES);
+//MD_Parola P = MD_Parola(HARDWARE_TYPE, CS_PIN, MAX_DEVICES);
 // SOFTWARE SPI
-//MD_Parola P = MD_Parola(HARDWARE_TYPE, DATA_PIN, CLK_PIN, CS_PIN, MAX_DEVICES);
+MD_Parola P = MD_Parola(HARDWARE_TYPE, DATA_PIN, CLK_PIN, CS_PIN, MAX_DEVICES);
 
 // Scrolling parameters
 uint8_t scrollSpeed = 25;    // default frame delay value
 textEffect_t scrollEffect = PA_SCROLL_LEFT;
 textPosition_t scrollAlign = PA_LEFT;
 uint16_t scrollPause = 0; // in milliseconds
-uint8_t ledIntensity = 0; // 0...15
+uint8_t ledIntensity = 7; // 0...15
 bool invertedFont = false;
 
 // Global message buffers shared by Serial and Scrolling functions
@@ -153,6 +153,7 @@ void readSerial(void)
 void setup()
 {
   Serial.begin(115200);
+  delay(100);
   Serial.print("\n[Parola Scrolling Display]\nType a message for the scrolling display\nEnd message line with a newline");
 
   P.begin();
