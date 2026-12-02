@@ -1,0 +1,9 @@
+# Require LF line endings
+* text=auto eol=lf
+
+# Binary files
+*.bin binary
+*.elf binary
+*.png binary
+*.jpg binary
+*.pdf binary

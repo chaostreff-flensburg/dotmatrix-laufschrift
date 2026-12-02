@@ -1,0 +1,19 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# IDE / editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*~
+
+# Clangd / compile databases
+.cache/
+compile_commands.json
+
+# OS
+.DS_Store
+Thumbs.db
