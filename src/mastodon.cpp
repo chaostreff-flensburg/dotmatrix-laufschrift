@@ -1,0 +1,259 @@
+#include "mastodon.h"
+
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <WiFiClientSecure.h>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#include <string_view>
+
+#include "certificate.h"
+#include "config.h"
+#include "logging.h"
+#include "network_time.h"
+#include "secrets.h"
+#include "wifi_connection.h"
+
+namespace dotmatrix::mastodon {
+namespace {
+
+constexpr const char* logTag = "mastodon";
+constexpr const char* preferencesNamespace = "mastodon";
+constexpr const char* lastIdKey = "lastId";
+constexpr const char* lastAccountKey = "lastAccount";
+constexpr std::string_view namePlaceholder = "%u";
+// Only the newest message matters, and xQueueOverwrite() needs a queue of length one.
+constexpr UBaseType_t queueLength = 1;
+
+using AccountName = std::array<char, accountBufferBytes>;
+
+QueueHandle_t messageQueue = nullptr;
+Preferences preferences;
+std::array<char, notificationIdBytes> lastNotificationId{};
+std::array<char, authorizationHeaderBytes> authorizationHeader{};
+JsonDocument responseFilter;
+
+display::Message buildMessage(const char* name) {
+    display::Message message{};
+    const std::string_view text = messageTemplate;
+    const size_t placeholderPosition = text.find(namePlaceholder);
+    if (placeholderPosition == std::string_view::npos) {
+        std::snprintf(message.data(), message.size(), "%s", messageTemplate);
+    } else {
+        std::snprintf(message.data(), message.size(), "%.*s%s%s", static_cast<int>(placeholderPosition), text.data(),
+                name, text.substr(placeholderPosition + namePlaceholder.size()).data());
+    }
+    return message;
+}
+
+void publish(const char* name) {
+    const display::Message message = buildMessage(name);
+    xQueueOverwrite(messageQueue, &message);
+}
+
+// Local accounts come without a domain; add it so the ticker always shows the full handle.
+AccountName fullAccountName(const char* account) {
+    AccountName name{};
+    if (std::strchr(account, '@') == nullptr) {
+        std::snprintf(name.data(), name.size(), "@%s@%s", account, mastodonHost);
+    } else {
+        std::snprintf(name.data(), name.size(), "@%s", account);
+    }
+    return name;
+}
+
+bool hasTag(JsonArrayConst tags, const char* wantedTag) {
+    for (JsonObjectConst tag : tags) {
+        if (strcasecmp(tag["name"] | "", wantedTag) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasAllRequiredTags(JsonArrayConst tags) {
+    for (const char* tag : requiredTags) {
+        if (!hasTag(tags, tag)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isAccountBlocked(const char* account) {
+    for (const char* blockedAccount : blockedAccounts) {
+        if (strcasecmp(account, blockedAccount) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Never show accounts from followers-only posts or direct messages.
+bool isVisibleToEveryone(JsonObjectConst status) {
+    const char* visibility = status["visibility"] | "";
+    return std::strcmp(visibility, "public") == 0 || std::strcmp(visibility, "unlisted") == 0;
+}
+
+ErrorCode errorForStatus(int32_t statusCode) {
+    switch (statusCode) {
+        case HTTP_CODE_UNAUTHORIZED:
+            return ErrorCode::HttpUnauthorized;
+        case HTTP_CODE_TOO_MANY_REQUESTS:
+            return ErrorCode::HttpRateLimited;
+        default:
+            return statusCode < 0 ? ErrorCode::HttpConnectFailed : ErrorCode::HttpUnexpectedStatus;
+    }
+}
+
+struct FetchResult {
+    ErrorCode error = ErrorCode::Ok;
+    std::optional<AccountName> account;
+};
+
+// Fetches new mention notifications; the account of the newest matching post wins.
+FetchResult fetchNewestMatchingAccount() {
+    std::array<char, urlBufferBytes> url{};
+    std::snprintf(url.data(), url.size(), "https://%s/api/v1/notifications?types%%5B%%5D=mention&limit=%" PRIu32 "%s%s",
+            mastodonHost, mentionsPerRequest,
+            lastNotificationId[0] == '\0' ? "" : "&since_id=", lastNotificationId.data());
+
+    WiFiClientSecure client;
+    client.setCACert(rootCertificatePem);
+    HTTPClient http;
+    // HTTP/1.0 avoids chunked encoding, so the body can be streamed straight into ArduinoJson.
+    http.useHTTP10(true);
+    http.setTimeout(httpTimeoutMillis);
+    http.setConnectTimeout(httpTimeoutMillis);
+    if (!http.begin(client, url.data())) {
+        return {ErrorCode::HttpConnectFailed, {}};
+    }
+    http.addHeader("Authorization", authorizationHeader.data());
+    http.addHeader("Accept", "application/json");
+
+    const int32_t statusCode = http.GET();
+    if (statusCode != HTTP_CODE_OK) {
+        http.end();
+        return {errorForStatus(statusCode), {}};
+    }
+    JsonDocument document;
+    const DeserializationError jsonError =
+            deserializeJson(document, http.getStream(), DeserializationOption::Filter(responseFilter));
+    http.end();
+    if (jsonError) {
+        return {ErrorCode::JsonInvalid, {}};
+    }
+
+    const JsonArrayConst notifications = document.as<JsonArrayConst>();
+    if (notifications.size() == 0) {
+        return {};
+    }
+    LOG_INFO(logTag, "%u new mention(s)", static_cast<unsigned>(notifications.size()));
+
+    // Notifications come newest first: remember the newest id even if nothing matches.
+    std::snprintf(lastNotificationId.data(), lastNotificationId.size(), "%s", notifications[0]["id"] | "");
+    preferences.putString(lastIdKey, lastNotificationId.data());
+
+    for (JsonObjectConst notification : notifications) {
+        const JsonObjectConst status = notification["status"];
+        if (status.isNull() || !isVisibleToEveryone(status) || !hasAllRequiredTags(status["tags"])) {
+            continue;
+        }
+        const char* account = status["account"]["acct"] | "";
+        if (account[0] == '\0') {
+            continue;
+        }
+        if (isAccountBlocked(account)) {
+            LOG_INFO(logTag, "skipped blocked account %s", account);
+            continue;
+        }
+        return {ErrorCode::Ok, fullAccountName(account)};
+    }
+    return {};
+}
+
+ErrorCode poll() {
+    const ErrorCode wifiError = wifi::ensureConnected();
+    if (wifiError != ErrorCode::Ok) {
+        return wifiError;
+    }
+    const ErrorCode timeError = ntp::synchronize();
+    if (timeError != ErrorCode::Ok) {
+        return timeError;
+    }
+
+    const FetchResult result = fetchNewestMatchingAccount();
+    if (result.account) {
+        LOG_INFO(logTag, "new account: %s", result.account->data());
+        preferences.putString(lastAccountKey, result.account->data());
+        publish(result.account->data());
+    }
+    return result.error;
+}
+
+void taskMain(void* /*unused*/) {
+    TickType_t lastWakeTicks = xTaskGetTickCount();
+    for (;;) {
+        const ErrorCode error = poll();
+        if (error != ErrorCode::Ok) {
+            LOG_WARN(logTag, "poll failed: %s", toString(error));
+        }
+        LOG_DEBUG(logTag, "stack headroom %u bytes", static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+        vTaskDelayUntil(&lastWakeTicks, pdMS_TO_TICKS(pollIntervalMillis));
+    }
+}
+
+} // namespace
+
+ErrorCode begin() {
+    messageQueue = xQueueCreate(queueLength, sizeof(display::Message));
+    if (messageQueue == nullptr) {
+        return ErrorCode::QueueCreateFailed;
+    }
+    if (!preferences.begin(preferencesNamespace, false)) {
+        publish(placeholderName);
+        return ErrorCode::StorageUnavailable;
+    }
+
+    // Keep only the fields we need: each full notification is several KB.
+    responseFilter[0]["id"] = true;
+    responseFilter[0]["status"]["visibility"] = true;
+    responseFilter[0]["status"]["account"]["acct"] = true;
+    responseFilter[0]["status"]["tags"][0]["name"] = true;
+    std::snprintf(authorizationHeader.data(), authorizationHeader.size(), "Bearer %s", mastodonToken);
+
+    if (preferences.isKey(lastIdKey)) {
+        preferences.getString(lastIdKey, lastNotificationId.data(), lastNotificationId.size());
+    }
+    // Show the last known account right after a reboot.
+    AccountName lastAccount{};
+    if (preferences.isKey(lastAccountKey) &&
+            preferences.getString(lastAccountKey, lastAccount.data(), lastAccount.size()) > 0) {
+        publish(lastAccount.data());
+    } else {
+        publish(placeholderName);
+    }
+
+    const BaseType_t taskCreated =
+            xTaskCreatePinnedToCore(taskMain, taskName, taskStackBytes, nullptr, taskPriority, nullptr, taskCore);
+    if (taskCreated != pdPASS) {
+        return ErrorCode::TaskCreateFailed;
+    }
+    return ErrorCode::Ok;
+}
+
+std::optional<display::Message> takeMessage() {
+    if (messageQueue == nullptr) return std::nullopt;
+
+    display::Message message{};
+    if (xQueueReceive(messageQueue, &message, 0) != pdTRUE) {
+        return std::nullopt;
+    }
+    return message;
+}
+
+} // namespace dotmatrix::mastodon

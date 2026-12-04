@@ -1,0 +1,10 @@
+CompileFlags:
+  # PlatformIO's compile_commands.json uses xtensa-esp32s3-elf-g++ (GCC).
+  # These GCC/Xtensa-only flags are unknown to clang and are stripped for clangd only;
+  # the real build is unaffected.
+  Remove:
+    - -mlongcalls
+    - -mdisable-hardware-atomics
+    - -mno-target-align
+    - -fstrict-volatile-bitfields
+    - -fno-tree-switch-conversion

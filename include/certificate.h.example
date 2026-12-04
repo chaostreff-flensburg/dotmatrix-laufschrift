@@ -1,0 +1,14 @@
+#pragma once
+
+namespace dotmatrix {
+
+// Root CA(s) of the Mastodon instance. TLS refuses the connection without a matching root.
+// Run: openssl s_client -connect DOMAIN:443 -servername DOMAIN -showcerts
+// and paste the matching root PEM(s) here.
+inline constexpr const char* rootCertificatePem = R"CERT(
+-----BEGIN CERTIFICATE-----
+PASTE ROOT CERTIFICATE HERE (e.g. ISRG Root X1 if the chain ends in Let's Encrypt)
+-----END CERTIFICATE-----
+)CERT";
+
+} // namespace dotmatrix
