@@ -14,6 +14,11 @@ inline constexpr const char* placeholderName = "Deine Mudda";
 
 inline constexpr uint32_t pollIntervalMillis = 90UL * 1000UL;
 
+// Accounts shown one after another; when the list is full a new account replaces the oldest one
+inline constexpr uint8_t maxShownAccounts = 10;
+// Minutes without a new account until the list is cleared and the default message is shown again (-1 = never)
+inline constexpr int32_t clearAccountsAfterMinutes = 120;
+
 // Accounts that are never shown
 // Size must match the entry count, e.g. std::array<const char*, 1> blockedAccounts{"evil_user@example.social"};
 inline constexpr std::array<const char*, 0> blockedAccounts{};

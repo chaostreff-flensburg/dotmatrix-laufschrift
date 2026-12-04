@@ -1,19 +1,20 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <freertos/FreeRTOS.h>
 #include <optional>
 
-#include "display.h"
+#include "config.h"
 #include "error_code.h"
 
 // Mastodon -> ticker
 //
 // A background task connects to WiFi, syncs the clock (needed for TLS) and polls the mention notifications of the
-// account behind mastodonToken every pollIntervalMillis. The newest public/unlisted post that contains all
-// requiredTags produces a new ticker message from messageTemplate with the author's account. The last account is
-// kept across reboots.
+// account behind mastodonToken every pollIntervalMillis. Authors of public/unlisted posts that contain all
+// requiredTags are collected in a list of at most maxShownAccounts entries. The list is cleared after
+// clearAccountsAfterMinutes without a new account and is kept across reboots.
 namespace dotmatrix::mastodon {
 
 inline constexpr uint32_t httpTimeoutMillis = 15000;
@@ -32,16 +33,26 @@ inline constexpr UBaseType_t taskPriority = 1;
 // loop() and the bit-banged display run on core 1; a TLS handshake there would stall the scrolling.
 inline constexpr BaseType_t taskCore = 0;
 
+using AccountName = std::array<char, accountBufferBytes>;
+
 /**
- * @brief Queues the last known (or placeholder) message and starts the background task. Call once from setup().
+ * @brief Accounts to show, oldest first. Only the first count entries are valid.
+ */
+struct AccountList {
+    std::array<AccountName, maxShownAccounts> accounts{};
+    uint8_t count = 0;
+};
+
+/**
+ * @brief Restores the stored account list and starts the background task. Call once from setup().
  * @return ErrorCode::QueueCreateFailed, ErrorCode::StorageUnavailable or ErrorCode::TaskCreateFailed on failure.
  */
 [[nodiscard]] ErrorCode begin();
 
 /**
- * @brief Takes the newest ticker message, if there is one. Call from loop(); never blocks.
- * @return UTF-8 message, or std::nullopt if nothing changed since the last call.
+ * @brief Takes the current account list if it changed since the last call. Call from loop(); never blocks.
+ * @return Copy of the list, or std::nullopt if nothing changed.
  */
-[[nodiscard]] std::optional<display::Message> takeMessage();
+[[nodiscard]] std::optional<AccountList> takeAccountList();
 
 } // namespace dotmatrix::mastodon

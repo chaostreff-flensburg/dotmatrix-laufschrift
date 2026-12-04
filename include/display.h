@@ -20,13 +20,14 @@ using Message = std::array<char, messageBufferBytes>;
 
 /**
  * @brief Drives the animation. Call from loop() as often as possible; never blocks.
+ * @return true once the current message has scrolled through completely and the next one should be shown.
  */
-void update();
+[[nodiscard]] bool update();
 
 /**
- * @brief Queues a new UTF-8 message. It replaces the current one as soon as the current scroll pass has finished.
+ * @brief Starts scrolling a UTF-8 message from the beginning. Call after begin() and whenever update() returned true.
  *        Longer messages are truncated; characters outside Latin-1 are dropped.
  */
-void setMessage(const char* utf8Message);
+void showMessage(const char* utf8Message);
 
 } // namespace dotmatrix::display

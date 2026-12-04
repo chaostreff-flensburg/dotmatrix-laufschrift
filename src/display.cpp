@@ -36,10 +36,8 @@ constexpr uint8_t bitsPerContinuation = 6;
 
 MD_Parola parola(hardwareType, dataPin, clockPin, chipSelectPin, matrixModuleCount);
 
-// shownText is scrolled by Parola, pendingText waits for the current pass to end.
+// Parola keeps a pointer to this buffer while it scrolls.
 Message shownText{};
-Message pendingText{};
-bool hasPendingMessage = false;
 
 // The font is indexed by ISO 8859-1. U+0080..U+00FF arrive as two UTF-8 bytes starting with 0xC2 or 0xC3;
 // every other multi-byte character has no glyph and is dropped. Converts in place, the result is never longer.
@@ -73,24 +71,19 @@ ErrorCode begin() {
     parola.setIntensity(ledIntensity);
     parola.setInvert(false);
     parola.setFont(extendedAsciiFont.data());
-    parola.displayText(shownText.data(), scrollAlignment, scrollSpeed, scrollPauseMillis, scrollEffect, scrollEffect);
+    // An empty first pass ends immediately, so the ticker picks the first real message right away.
+    showMessage("");
     return ErrorCode::Ok;
 }
 
-void update() {
-    if (!parola.displayAnimate()) return;
-
-    if (hasPendingMessage) {
-        shownText = pendingText;
-        hasPendingMessage = false;
-    }
-    parola.displayReset();
+bool update() {
+    return parola.displayAnimate();
 }
 
-void setMessage(const char* utf8Message) {
-    std::snprintf(pendingText.data(), pendingText.size(), "%s", utf8Message);
-    convertUtf8ToLatin1(pendingText);
-    hasPendingMessage = true;
+void showMessage(const char* utf8Message) {
+    std::snprintf(shownText.data(), shownText.size(), "%s", utf8Message);
+    convertUtf8ToLatin1(shownText);
+    parola.displayText(shownText.data(), scrollAlignment, scrollSpeed, scrollPauseMillis, scrollEffect, scrollEffect);
 }
 
 } // namespace dotmatrix::display

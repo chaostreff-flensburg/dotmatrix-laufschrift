@@ -3,6 +3,7 @@
 #include "display.h"
 #include "logging.h"
 #include "mastodon.h"
+#include "ticker.h"
 
 namespace {
 
@@ -28,9 +29,5 @@ void setup() {
 }
 
 void loop() {
-    const std::optional<dotmatrix::display::Message> message = dotmatrix::mastodon::takeMessage();
-    if (message) {
-        dotmatrix::display::setMessage(message->data());
-    }
-    dotmatrix::display::update();
+    dotmatrix::ticker::update();
 }

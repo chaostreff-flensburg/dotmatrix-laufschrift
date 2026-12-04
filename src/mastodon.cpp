@@ -1,15 +1,16 @@
 #include "mastodon.h"
 
+#include <Arduino.h>
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <WiFiClientSecure.h>
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <freertos/queue.h>
 #include <freertos/task.h>
-#include <string_view>
 
 #include "certificate.h"
 #include "config.h"
@@ -24,35 +25,71 @@ namespace {
 constexpr const char* logTag = "mastodon";
 constexpr const char* preferencesNamespace = "mastodon";
 constexpr const char* lastIdKey = "lastId";
-constexpr const char* lastAccountKey = "lastAccount";
-constexpr std::string_view namePlaceholder = "%u";
-// Only the newest message matters, and xQueueOverwrite() needs a queue of length one.
+constexpr const char* accountListKey = "accounts";
+// Only the newest list matters, and xQueueOverwrite() needs a queue of length one.
 constexpr UBaseType_t queueLength = 1;
+constexpr uint32_t millisPerMinute = 60UL * 1000UL;
+static_assert(clearAccountsAfterMinutes < 0 || clearAccountsAfterMinutes <= UINT32_MAX / millisPerMinute,
+        "clearAccountsAfterMinutes must fit into the millis() range");
 
-using AccountName = std::array<char, accountBufferBytes>;
-
-QueueHandle_t messageQueue = nullptr;
+QueueHandle_t accountListQueue = nullptr;
 Preferences preferences;
 std::array<char, notificationIdBytes> lastNotificationId{};
 std::array<char, authorizationHeaderBytes> authorizationHeader{};
 JsonDocument responseFilter;
+AccountList accountList;
+uint32_t lastListChangeMillis = 0;
 
-display::Message buildMessage(const char* name) {
-    display::Message message{};
-    const std::string_view text = messageTemplate;
-    const size_t placeholderPosition = text.find(namePlaceholder);
-    if (placeholderPosition == std::string_view::npos) {
-        std::snprintf(message.data(), message.size(), "%s", messageTemplate);
-    } else {
-        std::snprintf(message.data(), message.size(), "%.*s%s%s", static_cast<int>(placeholderPosition), text.data(),
-                name, text.substr(placeholderPosition + namePlaceholder.size()).data());
-    }
-    return message;
+void publishAccountList() {
+    xQueueOverwrite(accountListQueue, &accountList);
 }
 
-void publish(const char* name) {
-    const display::Message message = buildMessage(name);
-    xQueueOverwrite(messageQueue, &message);
+void storeAccountList() {
+    preferences.putBytes(accountListKey, &accountList, sizeof(accountList));
+}
+
+void restoreAccountList() {
+    // A stored list of a different size comes from a build with another maxShownAccounts; start empty then.
+    if (!preferences.isKey(accountListKey) || preferences.getBytesLength(accountListKey) != sizeof(accountList)) {
+        return;
+    }
+    preferences.getBytes(accountListKey, &accountList, sizeof(accountList));
+    if (accountList.count > maxShownAccounts) {
+        accountList = AccountList{};
+    }
+}
+
+bool isInAccountList(const AccountName& name) {
+    const auto first = accountList.accounts.begin();
+    return std::any_of(first, first + accountList.count, [&name](const AccountName& listed) {
+        return strcasecmp(listed.data(), name.data()) == 0;
+    });
+}
+
+// Appends name to the list, dropping the oldest entry when the list is full.
+bool addToAccountList(const AccountName& name) {
+    if (isInAccountList(name)) return false;
+
+    if (accountList.count == maxShownAccounts) {
+        std::rotate(accountList.accounts.begin(), accountList.accounts.begin() + 1, accountList.accounts.end());
+        accountList.accounts.back() = name;
+    } else {
+        accountList.accounts[accountList.count] = name;
+        accountList.count++;
+    }
+    return true;
+}
+
+void clearAccountListIfIdle() {
+    if (clearAccountsAfterMinutes < 0 || accountList.count == 0) return;
+
+    const uint32_t idleLimitMillis = static_cast<uint32_t>(clearAccountsAfterMinutes) * millisPerMinute;
+    if (millis() - lastListChangeMillis >= idleLimitMillis) {
+        LOG_INFO(logTag, "no new account for %" PRId32 " minutes, clearing the list", clearAccountsAfterMinutes);
+        accountList = AccountList{};
+        storeAccountList();
+        publishAccountList();
+    }
 }
 
 // Local accounts come without a domain; add it so the ticker always shows the full handle.
@@ -112,11 +149,11 @@ ErrorCode errorForStatus(int32_t statusCode) {
 
 struct FetchResult {
     ErrorCode error = ErrorCode::Ok;
-    std::optional<AccountName> account;
+    bool hasListChanged = false;
 };
 
-// Fetches new mention notifications; the account of the newest matching post wins.
-FetchResult fetchNewestMatchingAccount() {
+// Fetches new mention notifications and adds the authors of matching posts to the account list.
+FetchResult fetchNewMatchingAccounts() {
     std::array<char, urlBufferBytes> url{};
     std::snprintf(url.data(), url.size(), "https://%s/api/v1/notifications?types%%5B%%5D=mention&limit=%" PRIu32 "%s%s",
             mastodonHost, mentionsPerRequest,
@@ -158,8 +195,10 @@ FetchResult fetchNewestMatchingAccount() {
     std::snprintf(lastNotificationId.data(), lastNotificationId.size(), "%s", notifications[0]["id"] | "");
     preferences.putString(lastIdKey, lastNotificationId.data());
 
-    for (JsonObjectConst notification : notifications) {
-        const JsonObjectConst status = notification["status"];
+    // Oldest first, so that the newest account ends up at the end of the list.
+    FetchResult result;
+    for (size_t i = notifications.size(); i > 0; i--) {
+        const JsonObjectConst status = notifications[i - 1]["status"];
         if (status.isNull() || !isVisibleToEveryone(status) || !hasAllRequiredTags(status["tags"])) {
             continue;
         }
@@ -171,9 +210,13 @@ FetchResult fetchNewestMatchingAccount() {
             LOG_INFO(logTag, "skipped blocked account %s", account);
             continue;
         }
-        return {ErrorCode::Ok, fullAccountName(account)};
+        const AccountName name = fullAccountName(account);
+        if (addToAccountList(name)) {
+            LOG_INFO(logTag, "new account: %s", name.data());
+            result.hasListChanged = true;
+        }
     }
-    return {};
+    return result;
 }
 
 ErrorCode poll() {
@@ -186,11 +229,11 @@ ErrorCode poll() {
         return timeError;
     }
 
-    const FetchResult result = fetchNewestMatchingAccount();
-    if (result.account) {
-        LOG_INFO(logTag, "new account: %s", result.account->data());
-        preferences.putString(lastAccountKey, result.account->data());
-        publish(result.account->data());
+    const FetchResult result = fetchNewMatchingAccounts();
+    if (result.hasListChanged) {
+        lastListChangeMillis = millis();
+        storeAccountList();
+        publishAccountList();
     }
     return result.error;
 }
@@ -198,6 +241,7 @@ ErrorCode poll() {
 void taskMain(void* /*unused*/) {
     TickType_t lastWakeTicks = xTaskGetTickCount();
     for (;;) {
+        clearAccountListIfIdle();
         const ErrorCode error = poll();
         if (error != ErrorCode::Ok) {
             LOG_WARN(logTag, "poll failed: %s", toString(error));
@@ -210,12 +254,11 @@ void taskMain(void* /*unused*/) {
 } // namespace
 
 ErrorCode begin() {
-    messageQueue = xQueueCreate(queueLength, sizeof(display::Message));
-    if (messageQueue == nullptr) {
+    accountListQueue = xQueueCreate(queueLength, sizeof(AccountList));
+    if (accountListQueue == nullptr) {
         return ErrorCode::QueueCreateFailed;
     }
     if (!preferences.begin(preferencesNamespace, false)) {
-        publish(placeholderName);
         return ErrorCode::StorageUnavailable;
     }
 
@@ -229,14 +272,10 @@ ErrorCode begin() {
     if (preferences.isKey(lastIdKey)) {
         preferences.getString(lastIdKey, lastNotificationId.data(), lastNotificationId.size());
     }
-    // Show the last known account right after a reboot.
-    AccountName lastAccount{};
-    if (preferences.isKey(lastAccountKey) &&
-            preferences.getString(lastAccountKey, lastAccount.data(), lastAccount.size()) > 0) {
-        publish(lastAccount.data());
-    } else {
-        publish(placeholderName);
-    }
+    // The idle timer for clearing the list starts again with every boot.
+    restoreAccountList();
+    lastListChangeMillis = millis();
+    publishAccountList();
 
     const BaseType_t taskCreated =
             xTaskCreatePinnedToCore(taskMain, taskName, taskStackBytes, nullptr, taskPriority, nullptr, taskCore);
@@ -246,14 +285,14 @@ ErrorCode begin() {
     return ErrorCode::Ok;
 }
 
-std::optional<display::Message> takeMessage() {
-    if (messageQueue == nullptr) return std::nullopt;
+std::optional<AccountList> takeAccountList() {
+    if (accountListQueue == nullptr) return std::nullopt;
 
-    display::Message message{};
-    if (xQueueReceive(messageQueue, &message, 0) != pdTRUE) {
+    AccountList list;
+    if (xQueueReceive(accountListQueue, &list, 0) != pdTRUE) {
         return std::nullopt;
     }
-    return message;
+    return list;
 }
 
 } // namespace dotmatrix::mastodon
