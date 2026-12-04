@@ -18,6 +18,11 @@
 namespace dotmatrix::mastodon {
 
 inline constexpr uint32_t httpTimeoutMillis = 15000;
+// Response header lines must fit into one receive buffer; Mastodon's pagination Link header is a few hundred bytes.
+inline constexpr uint16_t httpReceiveBufferBytes = 2048;
+inline constexpr size_t responseChunkBytes = 512;
+inline constexpr int32_t httpStatusTooManyRequests = 429;
+inline constexpr int32_t endOfStream = -1;
 inline constexpr uint32_t mentionsPerRequest = 20;
 inline constexpr size_t urlBufferBytes = 256;
 inline constexpr size_t authorizationHeaderBytes = 128;

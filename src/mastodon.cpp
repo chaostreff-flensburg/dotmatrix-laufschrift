@@ -2,13 +2,12 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <HTTPClient.h>
 #include <Preferences.h>
-#include <WiFiClientSecure.h>
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <esp_http_client.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
@@ -37,6 +36,7 @@ Preferences preferences;
 std::array<char, notificationIdBytes> lastNotificationId{};
 std::array<char, authorizationHeaderBytes> authorizationHeader{};
 JsonDocument responseFilter;
+esp_http_client_handle_t httpClient = nullptr;
 AccountList accountList;
 uint32_t lastListChangeMillis = 0;
 
@@ -138,13 +138,81 @@ bool isVisibleToEveryone(JsonObjectConst status) {
 
 ErrorCode errorForStatus(int32_t statusCode) {
     switch (statusCode) {
-        case HTTP_CODE_UNAUTHORIZED:
+        case HttpStatus_Unauthorized:
             return ErrorCode::HttpUnauthorized;
-        case HTTP_CODE_TOO_MANY_REQUESTS:
+        case httpStatusTooManyRequests:
             return ErrorCode::HttpRateLimited;
         default:
-            return statusCode < 0 ? ErrorCode::HttpConnectFailed : ErrorCode::HttpUnexpectedStatus;
+            return ErrorCode::HttpUnexpectedStatus;
     }
+}
+
+// Streams the body of an open request into ArduinoJson, which accepts any type with read() and readBytes().
+// Reading in chunks keeps the number of TLS reads low.
+class HttpBodyReader {
+public:
+    explicit HttpBodyReader(esp_http_client_handle_t client) : client(client) {
+    }
+
+    int32_t read() {
+        if (chunkPosition == chunkLength && !refill()) return endOfStream;
+
+        const auto byte = static_cast<uint8_t>(chunk[chunkPosition]);
+        chunkPosition++;
+        return byte;
+    }
+
+    size_t readBytes(char* buffer, size_t length) {
+        size_t copiedBytes = 0;
+        while (copiedBytes < length) {
+            const int32_t byte = read();
+            if (byte == endOfStream) {
+                break;
+            }
+            buffer[copiedBytes] = static_cast<char>(byte);
+            copiedBytes++;
+        }
+        return copiedBytes;
+    }
+
+private:
+    bool refill() {
+        const int32_t receivedBytes = esp_http_client_read(client, chunk.data(), static_cast<int>(chunk.size()));
+        if (receivedBytes <= 0) return false;
+
+        chunkLength = static_cast<size_t>(receivedBytes);
+        chunkPosition = 0;
+        return true;
+    }
+
+    esp_http_client_handle_t client;
+    std::array<char, responseChunkBytes> chunk{};
+    size_t chunkLength = 0;
+    size_t chunkPosition = 0;
+};
+
+// On error paths the original error matters more than a failing close, so its result is dropped.
+void abortRequest() {
+    static_cast<void>(esp_http_client_close(httpClient));
+}
+
+ErrorCode openRequest(const char* url) {
+    if (esp_http_client_set_url(httpClient, url) != ESP_OK) return ErrorCode::HttpConnectFailed;
+
+    if (esp_http_client_open(httpClient, 0) != ESP_OK) {
+        abortRequest();
+        return ErrorCode::HttpConnectFailed;
+    }
+    if (esp_http_client_fetch_headers(httpClient) < 0) {
+        abortRequest();
+        return ErrorCode::HttpConnectFailed;
+    }
+    const int32_t statusCode = esp_http_client_get_status_code(httpClient);
+    if (statusCode != HttpStatus_Ok) {
+        abortRequest();
+        return errorForStatus(statusCode);
+    }
+    return ErrorCode::Ok;
 }
 
 struct FetchResult {
@@ -159,30 +227,21 @@ FetchResult fetchNewMatchingAccounts() {
             mastodonHost, mentionsPerRequest,
             lastNotificationId[0] == '\0' ? "" : "&since_id=", lastNotificationId.data());
 
-    WiFiClientSecure client;
-    client.setCACert(rootCertificatePem);
-    HTTPClient http;
-    // HTTP/1.0 avoids chunked encoding, so the body can be streamed straight into ArduinoJson.
-    http.useHTTP10(true);
-    http.setTimeout(httpTimeoutMillis);
-    http.setConnectTimeout(httpTimeoutMillis);
-    if (!http.begin(client, url.data())) {
-        return {ErrorCode::HttpConnectFailed, {}};
+    const ErrorCode openError = openRequest(url.data());
+    if (openError != ErrorCode::Ok) {
+        return {openError, {}};
     }
-    http.addHeader("Authorization", authorizationHeader.data());
-    http.addHeader("Accept", "application/json");
 
-    const int32_t statusCode = http.GET();
-    if (statusCode != HTTP_CODE_OK) {
-        http.end();
-        return {errorForStatus(statusCode), {}};
-    }
+    HttpBodyReader body(httpClient);
     JsonDocument document;
     const DeserializationError jsonError =
-            deserializeJson(document, http.getStream(), DeserializationOption::Filter(responseFilter));
-    http.end();
+            deserializeJson(document, body, DeserializationOption::Filter(responseFilter));
+    const esp_err_t closeError = esp_http_client_close(httpClient);
     if (jsonError) {
         return {ErrorCode::JsonInvalid, {}};
+    }
+    if (closeError != ESP_OK) {
+        return {ErrorCode::HttpConnectFailed, {}};
     }
 
     const JsonArrayConst notifications = document.as<JsonArrayConst>();
@@ -268,6 +327,25 @@ ErrorCode begin() {
     responseFilter[0]["status"]["account"]["acct"] = true;
     responseFilter[0]["status"]["tags"][0]["name"] = true;
     std::snprintf(authorizationHeader.data(), authorizationHeader.size(), "Bearer %s", mastodonToken);
+
+    // One client for all polls: its buffers are allocated once here instead of on every request.
+    std::array<char, urlBufferBytes> baseUrl{};
+    std::snprintf(baseUrl.data(), baseUrl.size(), "https://%s/", mastodonHost);
+    esp_http_client_config_t config{};
+    config.url = baseUrl.data();
+    config.cert_pem = rootCertificatePem;
+    config.timeout_ms = httpTimeoutMillis;
+    config.buffer_size = httpReceiveBufferBytes;
+    httpClient = esp_http_client_init(&config);
+    if (httpClient == nullptr) {
+        return ErrorCode::HttpInitFailed;
+    }
+    const bool areHeadersSet =
+            esp_http_client_set_header(httpClient, "Authorization", authorizationHeader.data()) == ESP_OK &&
+            esp_http_client_set_header(httpClient, "Accept", "application/json") == ESP_OK;
+    if (!areHeadersSet) {
+        return ErrorCode::HttpInitFailed;
+    }
 
     if (preferences.isKey(lastIdKey)) {
         preferences.getString(lastIdKey, lastNotificationId.data(), lastNotificationId.size());

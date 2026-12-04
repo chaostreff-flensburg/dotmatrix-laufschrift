@@ -12,6 +12,7 @@ enum class [[nodiscard]] ErrorCode : uint8_t {
     DisplayInitFailed,
     WifiConnectTimeout,
     TimeSyncTimeout,
+    HttpInitFailed,
     HttpConnectFailed,
     HttpUnauthorized,
     HttpRateLimited,
@@ -36,6 +37,8 @@ enum class [[nodiscard]] ErrorCode : uint8_t {
             return "wifi connect timeout";
         case ErrorCode::TimeSyncTimeout:
             return "time sync timeout";
+        case ErrorCode::HttpInitFailed:
+            return "http client init failed";
         case ErrorCode::HttpConnectFailed:
             return "http connection failed";
         case ErrorCode::HttpUnauthorized:
