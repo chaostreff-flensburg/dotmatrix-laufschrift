@@ -20,7 +20,7 @@ inline constexpr uint32_t pollIntervalMillis = 90UL * 1000UL;
 // Accounts shown one after another; when the list is full a new account replaces the oldest one
 inline constexpr uint8_t maxShownAccounts = 10;
 // Minutes without a new account until the list is cleared and the default message is shown again (-1 = never)
-inline constexpr int32_t clearAccountsAfterMinutes = 120;
+inline constexpr int32_t clearAccountsAfterMinutes = 10;
 
 // Maximum number of blocked accounts (locking managed over Serial commands)
 inline constexpr uint8_t maxBlockedAccounts = 20;
