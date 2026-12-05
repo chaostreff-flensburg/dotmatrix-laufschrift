@@ -3,7 +3,9 @@
 #include "display.h"
 #include "logging.h"
 #include "mastodon.h"
+#include "serial_commands.h"
 #include "ticker.h"
+#include "usb_host.h"
 
 namespace {
 
@@ -29,5 +31,10 @@ void setup() {
 }
 
 void loop() {
+    // Dim while plugged into a PC so the display stays within the port's current limit.
+    dotmatrix::usb_host::update();
+    dotmatrix::display::setUsbHostPowered(dotmatrix::usb_host::isConnected());
+
+    dotmatrix::serial_commands::update();
     dotmatrix::ticker::update();
 }

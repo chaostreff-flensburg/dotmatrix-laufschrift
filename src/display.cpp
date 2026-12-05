@@ -17,10 +17,12 @@
 
 #include "config.h"
 #include "font.h"
+#include "logging.h"
 
 namespace dotmatrix::display {
 namespace {
 
+constexpr const char* logTag = "display";
 constexpr MD_MAX72XX::moduleType_t hardwareType = MD_MAX72XX::FC16_HW;
 constexpr textEffect_t scrollEffect = PA_SCROLL_LEFT;
 constexpr textPosition_t scrollAlignment = PA_LEFT;
@@ -38,6 +40,7 @@ MD_Parola parola(hardwareType, dataPin, clockPin, chipSelectPin, matrixModuleCou
 
 // Parola keeps a pointer to this buffer while it scrolls.
 Message shownText{};
+uint8_t currentIntensity = usbHostLedIntensity;
 
 // The font is indexed by ISO 8859-1. U+0080..U+00FF arrive as two UTF-8 bytes starting with 0xC2 or 0xC3;
 // every other multi-byte character has no glyph and is dropped. Converts in place, the result is never longer.
@@ -68,7 +71,8 @@ void convertUtf8ToLatin1(Message& text) {
 ErrorCode begin() {
     if (!parola.begin()) return ErrorCode::DisplayInitFailed;
 
-    parola.setIntensity(ledIntensity);
+    // Start dim; full brightness only once setUsbHostPowered(false) confirms there is no PC attached.
+    parola.setIntensity(currentIntensity);
     parola.setInvert(false);
     parola.setFont(extendedAsciiFont.data());
     // An empty first pass ends immediately, so the ticker picks the first real message right away.
@@ -84,6 +88,14 @@ void showMessage(const char* utf8Message) {
     std::snprintf(shownText.data(), shownText.size(), "%s", utf8Message);
     convertUtf8ToLatin1(shownText);
     parola.displayText(shownText.data(), scrollAlignment, scrollSpeed, scrollPauseMillis, scrollEffect, scrollEffect);
+}
+
+void setUsbHostPowered(bool hostPowered) {
+    const uint8_t intensity = hostPowered ? usbHostLedIntensity : ledIntensity;
+    if (intensity == currentIntensity) return;
+    currentIntensity = intensity;
+    parola.setIntensity(intensity);
+    LOG_INFO(logTag, "brightness %u (%s)", static_cast<unsigned>(intensity), hostPowered ? "USB host" : "charger");
 }
 
 } // namespace dotmatrix::display

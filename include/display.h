@@ -30,4 +30,10 @@ using Message = std::array<char, messageBufferBytes>;
  */
 void showMessage(const char* utf8Message);
 
+/**
+ * @brief Selects usbHostLedIntensity while powered from a USB host, ledIntensity otherwise. Call after begin();
+ *        cheap to call every loop() because the display is only written when the value changes.
+ */
+void setUsbHostPowered(bool hostPowered);
+
 } // namespace dotmatrix::display
